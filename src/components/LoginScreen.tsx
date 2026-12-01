@@ -4,8 +4,11 @@ import {
   User,
   StaffMember,
   AcademicSettings,
+  TempAdminDelegation,
   calculateDefaultAcademicYear,
   buildMergedStaffLists,
+  mergeAdminsWithTempDelegates,
+  getActiveTempAdminForEmail,
 } from '../types';
 import { auth, googleProvider, fetchOrCreateUserProfile } from '../firebase';
 import {
@@ -20,6 +23,7 @@ import { SharePortalModal } from './SharePortalModal';
 interface LoginScreenProps {
   departments: Department[];
   staffDirectory?: StaffMember[];
+  tempAdminDelegations?: TempAdminDelegation[];
   academicSettings?: AcademicSettings;
   onUserAuthenticated: (user: User) => void;
   showToast?: (text: string, type: 'success' | 'warning' | 'info') => void;
@@ -29,15 +33,36 @@ interface LoginScreenProps {
 export const LoginScreen: React.FC<LoginScreenProps> = ({
   departments,
   staffDirectory = [],
+  tempAdminDelegations = [],
   academicSettings,
   onUserAuthenticated,
   showToast,
   lockedPortal,
 }) => {
-  const { admins: liveAdmins, faculty: liveFaculty } = useMemo(
-    () => buildMergedStaffLists(staffDirectory),
-    [staffDirectory]
+  const { admins: liveAdmins, faculty: liveFaculty } = useMemo(() => {
+    const base = buildMergedStaffLists(staffDirectory);
+    return {
+      admins: mergeAdminsWithTempDelegates(base.admins, tempAdminDelegations),
+      faculty: base.faculty,
+    };
+  }, [staffDirectory, tempAdminDelegations]);
+
+  const activeTempAdminCount = useMemo(
+    () => liveAdmins.filter((a) => a.isTempAdmin).length,
+    [liveAdmins]
   );
+
+  const formatShortExpiry = (iso?: string) => {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    return d.toLocaleString('en-IN', {
+      day: '2-digit',
+      month: 'short',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  };
 
   const urlPortal = detectPortalFromUrl();
   const effectivePortalLock = lockedPortal || urlPortal;
@@ -93,21 +118,32 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
 
 
-  // 1-Click Fast Sign-In for Admin / Office Staff
+  // 1-Click Fast Sign-In for Admin / Office Staff (including Active Temporary / Acting Admins)
   const handleQuickAdminLogin = async (staffMember: User) => {
     setLoading(true);
     setErrorMsg('');
     try {
+      const activeDel = getActiveTempAdminForEmail(staffMember.email, tempAdminDelegations);
       const adminUser: User = {
         ...staffMember,
         role: 'admin',
         approvalStatus: 'approved',
+        ...(activeDel
+          ? {
+              isTempAdmin: true,
+              tempAdminExpiresAt: activeDel.expiresAt,
+              tempAdminGrantedBy: activeDel.grantedByName,
+              tempAdminDelegationId: activeDel.id,
+            }
+          : {}),
       };
       onUserAuthenticated(adminUser);
       localStorage.setItem('assethub_active_user', JSON.stringify(adminUser));
       if (showToast) {
         showToast(
-          `Signed in as ${staffMember.name} (ADMIN / OFFICE STAFF)`,
+          adminUser.isTempAdmin
+            ? `Signed in as ${staffMember.name} (ACTING ADMIN • Temporary Access)`
+            : `Signed in as ${staffMember.name} (ADMIN / OFFICE STAFF)`,
           'success'
         );
       }
@@ -185,19 +221,31 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         return;
       }
 
-      // Admin portal check
+      // Admin portal check (supports permanent Admins + active Temporary Acting Admins)
       if (portal === 'admin') {
-        if (!isRegisteredAdmin && userProfile.role !== 'admin') {
+        const activeDel = getActiveTempAdminForEmail(emailLower, tempAdminDelegations);
+        if (!isRegisteredAdmin && !activeDel && userProfile.role !== 'admin') {
           setErrorMsg(
-            'Access Restricted: Admin & Office Staff portal is reserved for authorized Admin/Office Staff only (Malay Aggarwal, Arpit Singh, or staff added by Admin). Please switch to the Faculty Portal tab to enter.'
+            'Access Restricted: Admin & Office Staff portal is reserved for authorized Admin/Office Staff or an active Temporary Acting Admin delegated by Malay/Arpit. Please switch to the Faculty Portal tab to enter.'
           );
           return;
         }
         userProfile.role = 'admin';
+        if (activeDel) {
+          userProfile.isTempAdmin = true;
+          userProfile.tempAdminExpiresAt = activeDel.expiresAt;
+          userProfile.tempAdminGrantedBy = activeDel.grantedByName;
+          userProfile.tempAdminDelegationId = activeDel.id;
+        }
         onUserAuthenticated(userProfile);
         localStorage.setItem('assethub_active_user', JSON.stringify(userProfile));
         if (showToast) {
-          showToast(`Entered Admin Command Center as ${userProfile.name}`, 'success');
+          showToast(
+            activeDel
+              ? `Entered Admin Portal as ${userProfile.name} (Acting Admin)`
+              : `Entered Admin Command Center as ${userProfile.name}`,
+            'success'
+          );
         }
       }
     } catch (err: any) {
@@ -235,13 +283,22 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       if (portal === 'faculty') {
         userProfile.role = 'faculty';
       } else {
+        const activeDel = getActiveTempAdminForEmail(trimmedEmail, tempAdminDelegations);
         userProfile.role = 'admin';
+        if (activeDel) {
+          userProfile.isTempAdmin = true;
+          userProfile.tempAdminExpiresAt = activeDel.expiresAt;
+          userProfile.tempAdminGrantedBy = activeDel.grantedByName;
+          userProfile.tempAdminDelegationId = activeDel.id;
+        }
       }
       onUserAuthenticated(userProfile);
       localStorage.setItem('assethub_active_user', JSON.stringify(userProfile));
       if (showToast) {
         showToast(
-          `Signed in as ${userProfile.name} (${userProfile.role.toUpperCase()})`,
+          userProfile.isTempAdmin
+            ? `Signed in as ${userProfile.name} (ACTING ADMIN)`
+            : `Signed in as ${userProfile.name} (${userProfile.role.toUpperCase()})`,
           'success'
         );
       }
@@ -877,6 +934,15 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                 </button>
               </div>
 
+              {activeTempAdminCount > 0 && (
+                <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 flex items-center gap-2 text-[11px] text-amber-950">
+                  <span className="material-symbols-outlined text-[16px] text-amber-600 shrink-0">schedule_send</span>
+                  <span>
+                    <strong>{activeTempAdminCount} Temporary Acting Admin</strong> access active — click your name below to enter &amp; approve requests.
+                  </span>
+                </div>
+              )}
+
               {/* Quick Select Dropdown for Instant Admin Access */}
               <div className="flex items-center gap-2">
                 <select
@@ -893,13 +959,15 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                   <option value="">-- Direct 1-Click Access: Choose Admin Officer --</option>
                   {liveAdmins.map((staff) => (
                     <option key={staff.id} value={staff.id}>
-                      ⚡ Direct Access: {staff.name} • {staff.designation} [{staff.businessRole || 'Admin'}] ({staff.email})
+                      {staff.isTempAdmin
+                        ? `⏳ Acting Admin: ${staff.name} • Until ${formatShortExpiry(staff.tempAdminExpiresAt)} (${staff.email})`
+                        : `⚡ Direct Access: ${staff.name} • ${staff.designation} [${staff.businessRole || 'Admin'}] (${staff.email})`}
                     </option>
                   ))}
                 </select>
               </div>
 
-              {/* Fast 1-Click Buttons (Strictly Live Admin & Office Staff) */}
+              {/* Fast 1-Click Buttons (Live Admin & Office Staff + Active Acting Admins) */}
               <div className="flex flex-wrap items-center gap-2 pt-1">
                 <span className="text-[11px] font-bold text-[#426086] shrink-0">1-Click Fast Enter:</span>
                 {liveAdmins.map((staff, idx) => (
@@ -908,14 +976,26 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                     type="button"
                     onClick={() => handleQuickAdminLogin(staff)}
                     className={`px-3.5 py-1.5 text-white rounded-lg text-xs font-bold flex items-center gap-2 shadow-2xs cursor-pointer transition-colors ${
-                      idx % 2 === 0
+                      staff.isTempAdmin
+                        ? 'bg-amber-600 hover:bg-amber-700 border border-amber-400'
+                        : idx % 2 === 0
                         ? 'bg-[#0e1c2f] hover:bg-[#1a2f4c]'
                         : 'bg-[#004f55] hover:bg-[#003d42]'
                     }`}
                   >
-                    <span className={`w-2 h-2 rounded-full ${idx % 2 === 0 ? 'bg-emerald-400' : 'bg-teal-300'}`}></span>
+                    <span
+                      className={`w-2 h-2 rounded-full ${
+                        staff.isTempAdmin
+                          ? 'bg-amber-200 animate-pulse'
+                          : idx % 2 === 0
+                          ? 'bg-emerald-400'
+                          : 'bg-teal-300'
+                      }`}
+                    ></span>
                     <span>
-                      {staff.name} ({staff.businessRole || staff.designation || 'Admin'})
+                      {staff.isTempAdmin
+                        ? `${staff.name} (Acting Admin • Until ${formatShortExpiry(staff.tempAdminExpiresAt)})`
+                        : `${staff.name} (${staff.businessRole || staff.designation || 'Admin'})`}
                     </span>
                   </button>
                 ))}
@@ -930,7 +1010,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                       type="button"
                       onClick={() => handleQuickAdminLogin(staff)}
                       disabled={loading}
-                      className="p-3 rounded-xl border-2 border-[#cbdbf5] hover:border-[#0e1c2f] bg-white hover:bg-[#eff4ff]/60 transition-all text-left flex items-center gap-2.5 shadow-xs hover:shadow-md cursor-pointer group disabled:opacity-50"
+                      className={`p-3 rounded-xl border-2 transition-all text-left flex items-center gap-2.5 shadow-xs hover:shadow-md cursor-pointer group disabled:opacity-50 ${
+                        staff.isTempAdmin
+                          ? 'border-amber-300 hover:border-amber-600 bg-amber-50/60 hover:bg-amber-50'
+                          : 'border-[#cbdbf5] hover:border-[#0e1c2f] bg-white hover:bg-[#eff4ff]/60'
+                      }`}
                     >
                       <img
                         src={staff.avatar || `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(staff.name)}`}
@@ -938,16 +1022,24 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                         className="w-10 h-10 rounded-full object-cover shrink-0 border border-gray-200"
                       />
                       <div className="flex-1 min-w-0">
-                        <div className="flex items-center justify-between">
+                        <div className="flex items-center justify-between gap-1">
                           <span className="text-xs font-bold text-[#0e1c2f] group-hover:text-[#009299] transition-colors truncate">
                             {staff.name}
                           </span>
-                          <span className="text-[8px] font-bold px-1.5 py-0.5 rounded bg-[#0e1c2f] text-[#75f5fd] uppercase">
-                            {staff.businessRole || 'Staff'}
+                          <span
+                            className={`text-[8px] font-bold px-1.5 py-0.5 rounded uppercase shrink-0 ${
+                              staff.isTempAdmin
+                                ? 'bg-amber-600 text-white'
+                                : 'bg-[#0e1c2f] text-[#75f5fd]'
+                            }`}
+                          >
+                            {staff.isTempAdmin ? 'Acting Admin' : staff.businessRole || 'Staff'}
                           </span>
                         </div>
                         <p className="text-[10px] text-[#426086] truncate font-medium">
-                          {staff.designation}
+                          {staff.isTempAdmin
+                            ? `Until ${formatShortExpiry(staff.tempAdminExpiresAt)} • By ${staff.tempAdminGrantedBy || 'Admin'}`
+                            : staff.designation}
                         </p>
                         <p className="text-[9px] text-[#009299] font-mono truncate font-semibold">
                           {staff.email}

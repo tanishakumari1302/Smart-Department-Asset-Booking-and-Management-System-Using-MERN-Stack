@@ -31,7 +31,7 @@ import {
   deleteDoc,
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
-import { User, Asset, AssetCondition, Booking, AuditLog, DashboardKPIs, Department, Role, StaffMember, AcademicSettings, BrandingSettings, DEFAULT_BRANDING, FacultyCustodyProfile, calculateDefaultAcademicYear, ADMIN_OFFICE_STAFF, AUTHORIZED_FACULTY_MEMBERS } from './types';
+import { User, Asset, AssetCondition, Booking, AuditLog, DashboardKPIs, Department, Role, StaffMember, AcademicSettings, BrandingSettings, DEFAULT_BRANDING, FacultyCustodyProfile, TempAdminDelegation, calculateDefaultAcademicYear, ADMIN_OFFICE_STAFF, AUTHORIZED_FACULTY_MEMBERS } from './types';
 import { INITIAL_ASSETS, INITIAL_BOOKINGS, INITIAL_AUDIT_LOGS, INITIAL_DEPARTMENTS, REMOVED_ASSET_CODES } from '../server/seedData';
 
 // Initialize Firebase App
@@ -1435,6 +1435,60 @@ export async function saveFacultyCustodyRosterInFirestore(
   }
 }
 
+// Real-time listener for Temporary / Acting Admin Delegations (when Malay / Arpit delegate admin approval access)
+export function subscribeToTempAdminDelegations(
+  onData: (delegations: TempAdminDelegation[]) => void
+): Unsubscribe {
+  const docRef = doc(db, 'system_settings', 'temp_admin_delegations');
+  return onSnapshot(
+    docRef,
+    (snap) => {
+      if (snap.exists()) {
+        const data = snap.data() as { delegations?: TempAdminDelegation[] };
+        if (Array.isArray(data.delegations)) {
+          onData(data.delegations);
+          return;
+        }
+      }
+      onData([]);
+    },
+    (err) => {
+      console.warn('subscribeToTempAdminDelegations notice:', err);
+      onData([]);
+    }
+  );
+}
+
+// Save Temporary / Acting Admin Delegations permanently to Cloud Firestore
+export async function saveTempAdminDelegationsInFirestore(
+  delegations: TempAdminDelegation[],
+  actor?: User | null,
+  auditAction?: string,
+  auditDescription?: string
+): Promise<void> {
+  await ensureFirestoreAuth();
+  const docRef = doc(db, 'system_settings', 'temp_admin_delegations');
+  const cleanList = JSON.parse(JSON.stringify(delegations));
+  await setDoc(
+    docRef,
+    {
+      delegations: cleanList,
+      updatedAt: new Date().toISOString(),
+      updatedBy: actor?.name || 'Administrator',
+    },
+    { merge: true }
+  );
+
+  await logAuditToFirestore(
+    auditAction || 'Updated Temporary Admin Delegation',
+    'auth',
+    actor?.name || 'Administrator',
+    actor?.role || 'admin',
+    'temp_admin_delegations',
+    auditDescription || 'Updated temporary acting admin delegation access'
+  );
+}
+
 // Admin function to update Academic Year and Term Settings
 export async function updateAcademicSettingsInFirestore(
   settings: {
@@ -2306,7 +2360,7 @@ export async function deleteDepartmentFromFirestore(
   );
 }
 
-// Create Permanent Allocation directly in Firestore
+// Create Permanent Allocation directly in Firestore (supports Phone, Laptop, Monitor, or any Catalog/Custom Device)
 export async function createPermanentAllocationInFirestore(
   data: {
     assetCode: string;
@@ -2322,6 +2376,9 @@ export async function createPermanentAllocationInFirestore(
     status?: Booking['status'];
     purpose?: string;
     remarks?: string;
+    serialNumber?: string;
+    deviceType?: string;
+    registerInCatalog?: boolean;
   },
   actor?: User | null
 ): Promise<string> {
@@ -2330,19 +2387,26 @@ export async function createPermanentAllocationInFirestore(
   const bookingRef = doc(db, 'bookings', reqId);
   const now = new Date().toISOString();
   const qty = Math.max(1, Number(data.quantity || 1));
+  const cleanCode = data.assetCode.trim().toUpperCase();
+  const serialSuffix = data.serialNumber?.trim()
+    ? ` [S/N / IMEI: ${data.serialNumber.trim()}]`
+    : '';
+  const combinedRemarks = `${data.remarks?.trim() || `Assigned by ${actor?.name || 'Administrator'}`}${
+    serialSuffix && !(data.remarks || '').includes(data.serialNumber?.trim() || '') ? serialSuffix : ''
+  }`;
 
   const payload: Record<string, any> = {
     _id: reqId,
     id: reqId,
     reqId,
-    assetCode: data.assetCode.trim().toUpperCase(),
+    assetCode: cleanCode,
     assetName: data.assetName.trim(),
     requesterId: actor?.id || 'admin_assigned',
     requesterName: data.requesterName.trim(),
     requesterEmail: (data.requesterEmail || '').trim().toLowerCase(),
-    requesterRole: data.requesterRole?.trim() || 'Custodian',
-    requesterDept: data.requesterDept?.trim() || 'Central Administration',
-    department: data.requesterDept?.trim() || 'Central Administration',
+    requesterRole: data.requesterRole?.trim() || 'Faculty Custodian',
+    requesterDept: data.requesterDept?.trim() || 'Academic Faculty',
+    department: data.requesterDept?.trim() || 'Academic Faculty',
     type: 'permanent',
     bookingType: 'permanent',
     quantity: qty,
@@ -2350,20 +2414,25 @@ export async function createPermanentAllocationInFirestore(
     venue: data.venue.trim(),
     grantId: data.grantId?.trim() || `PERM-GRANT-${new Date().getFullYear()}`,
     tenancyDuration: data.tenancyDuration?.trim() || 'Permanent Allocation (Multi-Year Institutional Tenure)',
-    purpose: data.purpose?.trim() || 'Dedicated permanent departmental asset allocation',
+    purpose:
+      data.purpose?.trim() ||
+      (data.deviceType
+        ? `Dedicated permanent ${data.deviceType} allocation`
+        : 'Dedicated permanent departmental asset allocation'),
     status: data.status || 'approved',
-    remarks: data.remarks?.trim() || `Assigned by ${actor?.name || 'Administrator'}`,
+    remarks: combinedRemarks,
     approvedBy: actor?.name || 'Administrator',
     stockDeducted: true,
+    allottedDirectly: true,
     createdAt: now,
     updatedAt: now,
   };
 
   await setDoc(bookingRef, payload);
 
-  // Sync availableQuantity & permanentQuantity on asset doc if it exists
+  // Sync availableQuantity & permanentQuantity on existing catalog asset, OR register new Phone/Laptop in Browse Catalog if requested
   try {
-    const assetRef = doc(db, 'assets', payload.assetCode);
+    const assetRef = doc(db, 'assets', cleanCode);
     const assetSnap = await getDoc(assetRef);
     if (assetSnap.exists()) {
       const a = assetSnap.data() as Asset;
@@ -2380,11 +2449,40 @@ export async function createPermanentAllocationInFirestore(
         availableQuantity: nextAvail,
         permanentQuantity: (a.permanentQuantity || 0) + qty,
         status: nextStatus,
+        ...(data.serialNumber?.trim() ? { serialNumber: data.serialNumber.trim() } : {}),
         updatedAt: now,
       });
+    } else if (data.registerInCatalog) {
+      const newCatalogAsset: Asset = {
+        _id: cleanCode,
+        code: cleanCode,
+        name: data.assetName.trim(),
+        department: payload.requesterDept,
+        category: 'it',
+        categoryLabel: 'Technical & IT Equipment',
+        classification: data.deviceType ? `Permanent ${data.deviceType}` : 'Permanent IT Device',
+        description: combinedRemarks,
+        totalQuantity: qty,
+        availableQuantity: 0,
+        dispatchedQuantity: 0,
+        permanentQuantity: qty,
+        minThreshold: 0,
+        isConsumable: false,
+        isReusable: true,
+        unit: 'units',
+        location: data.venue.trim(),
+        serialNumber: (data.serialNumber || '').trim(),
+        barcodeValue: cleanCode,
+        status: 'dispatched',
+        condition: 'good',
+        conditionRemarks: `Permanently allocated to ${data.requesterName.trim()}`,
+        barcodeTagStatus: 'verified',
+        updatedAt: now,
+      };
+      await setDoc(assetRef, newCatalogAsset);
     }
   } catch {
-    // ignore if custom SKU not in assets catalog
+    // ignore catalog sync edge cases
   }
 
   await logAuditToFirestore(

@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { User, Asset, AssetCondition, Booking, AuditLog, DashboardKPIs, ClusterInfo, Department, Role, StaffMember, AcademicSettings, BrandingSettings, DEFAULT_BRANDING, calculateDefaultAcademicYear, isTabAllowedForRole, TAB_LABELS, ADMIN_OFFICE_STAFF, AUTHORIZED_FACULTY_MEMBERS } from './types';
+import { User, Asset, AssetCondition, Booking, AuditLog, DashboardKPIs, ClusterInfo, Department, Role, StaffMember, AcademicSettings, BrandingSettings, TempAdminDelegation, DEFAULT_BRANDING, calculateDefaultAcademicYear, isTabAllowedForRole, getActiveTempAdminForEmail, TAB_LABELS, ADMIN_OFFICE_STAFF, AUTHORIZED_FACULTY_MEMBERS } from './types';
 import { playBookingRequestSound, playBookingConfirmedSound, playAdminRequestReceivedSound } from './utils/soundUtils';
 import { detectPortalFromUrl, setPortalInUrl } from './utils/portalUtils';
 import {
@@ -17,6 +17,8 @@ import {
   updateAcademicSettingsInFirestore,
   subscribeToBrandingSettings,
   updateBrandingSettingsInFirestore,
+  subscribeToTempAdminDelegations,
+  saveTempAdminDelegationsInFirestore,
   updateUserRoleAndDepartment,
   addStaffMemberToFirestore,
   updateStaffMemberInFirestore,
@@ -159,11 +161,13 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [isMobileNavOpen, setIsMobileNavOpen] = useState(false);
 
-  // Academic calendar & college branding settings state
+  // Academic calendar, branding & temporary admin delegations state
   const [academicSettings, setAcademicSettings] = useState<AcademicSettings>(calculateDefaultAcademicYear());
   const [isAcademicSettingsModalOpen, setIsAcademicSettingsModalOpen] = useState(false);
   const [branding, setBranding] = useState<BrandingSettings>(DEFAULT_BRANDING);
   const [isBrandingModalOpen, setIsBrandingModalOpen] = useState(false);
+  const [tempAdminDelegations, setTempAdminDelegations] = useState<TempAdminDelegation[]>([]);
+  const [tempAdminLoaded, setTempAdminLoaded] = useState(false);
 
   // Modals state
   const [rejectModalBooking, setRejectModalBooking] = useState<Booking | null>(null);
@@ -384,6 +388,12 @@ export default function App() {
       setStaffDirectory(liveStaff);
     });
 
+    // Global live Temporary / Acting Admin Delegations listener (enables Acting Admin login & instant revoke/expiry)
+    const unsubTempAdmins = subscribeToTempAdminDelegations((delegations) => {
+      setTempAdminDelegations(delegations);
+      setTempAdminLoaded(true);
+    });
+
     const setupFirebase = async () => {
       // Unblock loading state rapidly so users see UI immediately even on slow/cold connections
       const timeoutId = setTimeout(() => {
@@ -409,8 +419,34 @@ export default function App() {
       if (unsubAcademic) unsubAcademic();
       if (unsubBranding) unsubBranding();
       if (unsubGlobalStaff) unsubGlobalStaff();
+      if (unsubTempAdmins) unsubTempAdmins();
     };
   }, []);
+
+  // Auto-expire or instantly revoke active Temporary / Acting Admin sessions
+  useEffect(() => {
+    if (!tempAdminLoaded || !currentUser?.isTempAdmin) return;
+
+    const verifyStillActive = () => {
+      const stillValid = getActiveTempAdminForEmail(currentUser.email, tempAdminDelegations);
+      if (!stillValid) {
+        try {
+          localStorage.removeItem('assethub_active_user');
+        } catch {
+          // ignore
+        }
+        setCurrentUser(null);
+        showToast(
+          'Your Temporary Acting Admin access has expired or been revoked by Admin.',
+          'warning'
+        );
+      }
+    };
+
+    verifyStillActive();
+    const interval = setInterval(verifyStillActive, 30000);
+    return () => clearInterval(interval);
+  }, [currentUser, tempAdminDelegations, tempAdminLoaded]);
 
   // Firebase Auth listener - Show login screen first, app only after real login
   useEffect(() => {
@@ -781,11 +817,26 @@ export default function App() {
     status?: Booking['status'];
     purpose?: string;
     remarks?: string;
+    serialNumber?: string;
+    deviceType?: string;
+    registerInCatalog?: boolean;
   }) => {
     if (!currentUser || currentUser.role !== 'admin') {
       throw new Error('Only administrators can assign permanent allocations.');
     }
     await createPermanentAllocationInFirestore(data, currentUser);
+  };
+
+  // Save Temporary / Acting Admin delegations
+  const handleSaveTempAdminDelegations = async (
+    delegations: TempAdminDelegation[],
+    auditAction?: string,
+    auditDesc?: string
+  ) => {
+    if (!currentUser || currentUser.role !== 'admin') {
+      throw new Error('Only administrators can manage temporary admin delegations.');
+    }
+    await saveTempAdminDelegationsInFirestore(delegations, currentUser, auditAction, auditDesc);
   };
 
   const handleUpdateBooking = async (reqId: string, updates: Partial<Booking>) => {
@@ -1071,6 +1122,7 @@ export default function App() {
         <LoginScreen
           departments={departments}
           staffDirectory={staffDirectory}
+          tempAdminDelegations={tempAdminDelegations}
           academicSettings={academicSettings}
           onUserAuthenticated={handleSelectUser}
           showToast={showToast}
@@ -1132,11 +1184,49 @@ export default function App() {
           bookings={scopedBookings}
           assets={scopedAssets}
           staffDirectory={staffDirectory}
+          tempAdminDelegations={tempAdminDelegations}
           showToast={showToast}
         />
 
         {/* Content Body */}
         <main className="w-full pt-20 px-4 sm:px-6 lg:px-8 pb-12 flex-1">
+          {/* Active Temporary / Acting Admin Banner */}
+          {currentUser?.isTempAdmin && !previewRole && (
+            <div className="mb-5 p-3 px-4 rounded-xl bg-amber-600 text-white shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs select-none">
+              <div className="flex items-center gap-2.5">
+                <span className="material-symbols-outlined text-[20px] text-amber-100">schedule_send</span>
+                <div>
+                  <span className="font-bold">
+                    Acting Admin Mode Active (Delegated by {currentUser.tempAdminGrantedBy || 'Admin'})
+                  </span>
+                  <p className="text-[11px] text-amber-50">
+                    You have full Admin approval &amp; edit permissions until{' '}
+                    <strong>
+                      {currentUser.tempAdminExpiresAt
+                        ? new Date(currentUser.tempAdminExpiresAt).toLocaleString('en-IN', {
+                            day: '2-digit',
+                            month: 'short',
+                            year: 'numeric',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })
+                        : 'expiry'}
+                    </strong>
+                    .
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCurrentTab('request-approvals')}
+                className="px-3 py-1.5 bg-white text-amber-900 hover:bg-amber-50 rounded-lg font-bold text-xs transition-all shadow-xs flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
+              >
+                <span className="material-symbols-outlined text-[16px]">task_alt</span>
+                <span>Open Request Approvals ({pendingApprovalsCount})</span>
+              </button>
+            </div>
+          )}
+
           {/* Admin Preview Perspective Banner */}
           {previewRole && currentUser?.role === 'admin' && (
             <div className="mb-5 p-3 px-4 rounded-xl bg-[#009299] text-white shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs select-none">
@@ -1408,6 +1498,8 @@ export default function App() {
                       onDeleteDepartment={handleDeleteDepartment}
                       onOpenAuthModal={() => setIsAuthModalOpen(true)}
                       onOpenAcademicSettingsModal={() => setIsAcademicSettingsModalOpen(true)}
+                      tempAdminDelegations={tempAdminDelegations}
+                      onSaveTempAdminDelegations={handleSaveTempAdminDelegations}
                       showToast={showToast}
                     />
                   )}

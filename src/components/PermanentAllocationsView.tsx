@@ -21,6 +21,9 @@ interface PermanentAllocationsViewProps {
     status?: BookingStatus;
     purpose?: string;
     remarks?: string;
+    serialNumber?: string;
+    deviceType?: string;
+    registerInCatalog?: boolean;
   }) => Promise<void>;
   onUpdateBooking?: (reqId: string, updates: Partial<Booking>) => Promise<void>;
   onDeleteBooking?: (reqId: string) => Promise<void>;
@@ -59,6 +62,10 @@ export const PermanentAllocationsView: React.FC<PermanentAllocationsViewProps> =
   const [quantity, setQuantity] = useState<number>(1);
   const [status, setStatus] = useState<BookingStatus>('approved');
   const [remarks, setRemarks] = useState('');
+  const [deviceType, setDeviceType] = useState<string>('Hardware');
+  const [serialNumber, setSerialNumber] = useState('');
+  const [registerInCatalog, setRegisterInCatalog] = useState<boolean>(true);
+  const [selectedCustodianKey, setSelectedCustodianKey] = useState<string>('__custom__');
   const [saving, setSaving] = useState(false);
 
   // Inline remove confirm state
@@ -67,10 +74,14 @@ export const PermanentAllocationsView: React.FC<PermanentAllocationsViewProps> =
 
   const isAdmin = currentUser?.role === 'admin';
 
-  // Live merged staff roster for quick custodian selection
-  const allCustodians = useMemo(() => {
-    const { allActive } = buildMergedStaffLists(staffDirectory);
-    return allActive;
+  // Live merged staff roster grouped into Faculty & Admin/Office Staff for 1-click custodian selection
+  const { facultyCustodians, adminCustodians, allCustodians } = useMemo(() => {
+    const { admins, faculty, allActive } = buildMergedStaffLists(staffDirectory);
+    return {
+      facultyCustodians: faculty,
+      adminCustodians: admins,
+      allCustodians: allActive,
+    };
   }, [staffDirectory]);
 
   // Live permanent bookings from Firestore (excluding legacy Adil Raja / AST-0017 if still cached)
@@ -137,21 +148,58 @@ export const PermanentAllocationsView: React.FC<PermanentAllocationsViewProps> =
     );
   }, [permBookings, modalSearch]);
 
-  const openAddModal = () => {
+  const generateQuickSku = (prefix: string) => {
+    const rand = Math.floor(1000 + Math.random() * 9000);
+    return `${prefix}-${rand}`;
+  };
+
+  const applyDevicePreset = (preset: 'phone' | 'laptop' | 'monitor' | 'catalog') => {
+    if (preset === 'phone') {
+      setSelectedAssetCode('__custom__');
+      setCustomAssetCode(generateQuickSku('PHN'));
+      setDeviceType('Phone');
+      setAssetName('');
+      setRegisterInCatalog(true);
+      setQuantity(1);
+    } else if (preset === 'laptop') {
+      setSelectedAssetCode('__custom__');
+      setCustomAssetCode(generateQuickSku('LPT'));
+      setDeviceType('Laptop');
+      setAssetName('');
+      setRegisterInCatalog(true);
+      setQuantity(1);
+    } else if (preset === 'monitor') {
+      setSelectedAssetCode('__custom__');
+      setCustomAssetCode(generateQuickSku('MON'));
+      setDeviceType('Monitor / PC');
+      setAssetName('');
+      setRegisterInCatalog(true);
+      setQuantity(1);
+    } else {
+      const defaultAsset = assets[0];
+      setSelectedAssetCode(defaultAsset?.code || '__custom__');
+      setCustomAssetCode(defaultAsset?.code || generateQuickSku('AST'));
+      setDeviceType('Catalog Asset');
+      setAssetName(defaultAsset?.name || '');
+      setRegisterInCatalog(false);
+    }
+  };
+
+  const openAddModal = (initialPreset: 'catalog' | 'phone' | 'laptop' = 'catalog') => {
     setEditingRecord(null);
-    const defaultAsset = assets[0];
-    setSelectedAssetCode(defaultAsset?.code || '__custom__');
-    setCustomAssetCode(defaultAsset?.code || 'AST-0099');
-    setAssetName(defaultAsset?.name || '');
-    setCustodianName(allCustodians[0]?.name || 'Malay Aggarwal');
-    setCustodianEmail(allCustodians[0]?.email || 'malay@sunstone.in');
-    setCustodianDept(allCustodians[0]?.department || 'Central Administration & Activation Node');
-    setVenue(allCustodians[0]?.room || 'Main Admin Building, Suite 101');
+    const defaultCustodian = facultyCustodians[0] || allCustodians[0];
+    setSelectedCustodianKey(defaultCustodian?.email || '__custom__');
+    setCustodianName(defaultCustodian?.name || '');
+    setCustodianEmail(defaultCustodian?.email || '');
+    setCustodianDept(defaultCustodian?.department || 'Academic Faculty');
+    setVenue(defaultCustodian?.room || 'Faculty Cabin / Academic Block');
     setGrantId(`PERM-GRANT-${new Date().getFullYear()}`);
     setDuration('Permanent Allocation (Multi-Year Institutional Tenure)');
     setQuantity(1);
     setStatus('approved');
+    setSerialNumber('');
     setRemarks('');
+    applyDevicePreset(initialPreset);
     setIsAddEditOpen(true);
   };
 
@@ -161,6 +209,12 @@ export const PermanentAllocationsView: React.FC<PermanentAllocationsViewProps> =
     setSelectedAssetCode(matchesCatalog ? b.assetCode : '__custom__');
     setCustomAssetCode(b.assetCode || '');
     setAssetName(b.assetName || '');
+    const matchedCust = allCustodians.find(
+      (u) =>
+        (b.requesterEmail && u.email.toLowerCase() === b.requesterEmail.toLowerCase()) ||
+        u.name.toLowerCase() === (b.requesterName || '').toLowerCase()
+    );
+    setSelectedCustodianKey(matchedCust ? matchedCust.email : '__custom__');
     setCustodianName(b.requesterName || '');
     setCustodianEmail(b.requesterEmail || '');
     setCustodianDept(b.requesterDept || b.department || 'Central Administration');
@@ -169,6 +223,15 @@ export const PermanentAllocationsView: React.FC<PermanentAllocationsViewProps> =
     setDuration(b.tenancyDuration || 'Permanent Allocation (Multi-Year Institutional Tenure)');
     setQuantity(b.quantity || 1);
     setStatus(b.status || 'approved');
+    setDeviceType(
+      (b.assetCode || '').startsWith('PHN')
+        ? 'Phone'
+        : (b.assetCode || '').startsWith('LPT')
+        ? 'Laptop'
+        : 'Hardware'
+    );
+    setSerialNumber('');
+    setRegisterInCatalog(false);
     setRemarks(b.remarks || '');
     setIsAddEditOpen(true);
   };
@@ -181,6 +244,13 @@ export const PermanentAllocationsView: React.FC<PermanentAllocationsViewProps> =
       if (showToast) showToast('Please fill SKU code, asset name, custodian, and venue.', 'warning');
       return;
     }
+
+    const snTrim = serialNumber.trim();
+    const combinedRemarks = snTrim
+      ? remarks.trim()
+        ? `S/N / IMEI: ${snTrim} • ${remarks.trim()}`
+        : `S/N / IMEI: ${snTrim}`
+      : remarks.trim();
 
     setSaving(true);
     try {
@@ -198,7 +268,7 @@ export const PermanentAllocationsView: React.FC<PermanentAllocationsViewProps> =
           tenancyDuration: duration.trim(),
           quantity: Math.max(1, Number(quantity) || 1),
           status,
-          remarks: remarks.trim(),
+          remarks: combinedRemarks,
         });
         if (showToast) showToast(`Updated permanent allocation for ${assetName.trim()}`, 'success');
       } else if (onAddPermanentAllocation) {
@@ -213,9 +283,17 @@ export const PermanentAllocationsView: React.FC<PermanentAllocationsViewProps> =
           tenancyDuration: duration.trim(),
           quantity: Math.max(1, Number(quantity) || 1),
           status,
-          remarks: remarks.trim(),
+          remarks: combinedRemarks,
+          serialNumber: snTrim || undefined,
+          deviceType: deviceType || undefined,
+          registerInCatalog: selectedAssetCode === '__custom__' ? registerInCatalog : false,
         });
-        if (showToast) showToast(`Added permanent allocation for ${custodianName.trim()}`, 'success');
+        if (showToast) {
+          showToast(
+            `Permanently allotted ${assetName.trim()} to ${custodianName.trim()}`,
+            'success'
+          );
+        }
       }
       setIsAddEditOpen(false);
     } catch (err: any) {
@@ -259,14 +337,34 @@ export const PermanentAllocationsView: React.FC<PermanentAllocationsViewProps> =
         </div>
 
         {isAdmin && onAddPermanentAllocation && (
-          <button
-            type="button"
-            onClick={openAddModal}
-            className="h-9 px-4 rounded-lg bg-[#0e1c2f] hover:bg-[#426086] text-white text-xs font-bold shadow-sm flex items-center gap-1.5 transition-all cursor-pointer shrink-0"
-          >
-            <span className="material-symbols-outlined text-[18px]">add_circle</span>
-            <span>Add Permanent Allocation</span>
-          </button>
+          <div className="flex items-center flex-wrap gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => openAddModal('phone')}
+              className="h-9 px-3 rounded-lg bg-[#004f55] hover:bg-[#003b40] text-white text-xs font-bold shadow-sm flex items-center gap-1.5 transition-all cursor-pointer"
+              title="Permanently allot an official Phone to any Faculty"
+            >
+              <span className="material-symbols-outlined text-[17px]">smartphone</span>
+              <span>Allot Phone</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => openAddModal('laptop')}
+              className="h-9 px-3 rounded-lg bg-[#426086] hover:bg-[#2f496a] text-white text-xs font-bold shadow-sm flex items-center gap-1.5 transition-all cursor-pointer"
+              title="Permanently allot a Laptop to any Faculty"
+            >
+              <span className="material-symbols-outlined text-[17px]">laptop_mac</span>
+              <span>Allot Laptop</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => openAddModal('catalog')}
+              className="h-9 px-3.5 rounded-lg bg-[#0e1c2f] hover:bg-[#1e3554] text-white text-xs font-bold shadow-sm flex items-center gap-1.5 transition-all cursor-pointer"
+            >
+              <span className="material-symbols-outlined text-[17px]">add_circle</span>
+              <span>Add Permanent Allocation</span>
+            </button>
+          </div>
         )}
       </div>
 
@@ -439,12 +537,21 @@ export const PermanentAllocationsView: React.FC<PermanentAllocationsViewProps> =
                     <tr key={rowId || `perm-${idx}`} className="hover:bg-[#eff4ff]/40 transition-colors">
                       <td className="px-4 py-3 font-mono font-bold text-[#0e1c2f]">{b.assetCode}</td>
                       <td className="px-4 py-3 font-medium text-[#0b1c30]">
-                        {b.assetName}
-                        {b.quantity > 1 && (
-                          <span className="ml-1.5 text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#eff4ff] text-[#009299]">
-                            x{b.quantity}
-                          </span>
-                        )}
+                        <div className="flex flex-col">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span>{b.assetName}</span>
+                            {b.quantity > 1 && (
+                              <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#eff4ff] text-[#009299]">
+                                x{b.quantity}
+                              </span>
+                            )}
+                          </div>
+                          {b.remarks && (
+                            <span className="text-[10px] text-[#72777f] truncate max-w-[260px]" title={b.remarks}>
+                              {b.remarks}
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className="px-4 py-3">
                         <div className="flex flex-col">
@@ -560,10 +667,73 @@ export const PermanentAllocationsView: React.FC<PermanentAllocationsViewProps> =
               </button>
             </div>
 
-            <form onSubmit={handleSavePermanent} className="p-6 overflow-y-auto flex-1 flex flex-col gap-3.5 text-xs">
+            <form
+              id="perm-alloc-form"
+              onSubmit={handleSavePermanent}
+              className="p-6 overflow-y-auto flex-1 flex flex-col gap-3.5 text-xs"
+            >
+              {/* Quick Device Type Presets (Phone / Laptop / Monitor / Catalog) */}
+              {!editingRecord && (
+                <div className="p-3 rounded-xl bg-[#eff4ff]/70 border border-[#cbdbf5]">
+                  <span className="block text-[10px] font-bold uppercase tracking-wider text-[#426086] mb-2">
+                    Quick Device Preset (Allocate Phone, Laptop, or Catalog Hardware to Any Faculty)
+                  </span>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => applyDevicePreset('phone')}
+                      className={`h-8 px-2.5 rounded-lg border text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-all ${
+                        deviceType === 'Phone' && selectedAssetCode === '__custom__'
+                          ? 'bg-[#004f55] text-white border-[#004f55] shadow-xs'
+                          : 'bg-white text-[#0b1c30] border-[#cbdbf5] hover:bg-[#eff4ff]'
+                      }`}
+                    >
+                      <span className="material-symbols-outlined text-[15px]">smartphone</span>
+                      <span>Phone</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => applyDevicePreset('laptop')}
+                      className={`h-8 px-2.5 rounded-lg border text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-all ${
+                        deviceType === 'Laptop' && selectedAssetCode === '__custom__'
+                          ? 'bg-[#0e1c2f] text-white border-[#0e1c2f] shadow-xs'
+                          : 'bg-white text-[#0b1c30] border-[#cbdbf5] hover:bg-[#eff4ff]'
+                      }`}
+                    >
+                      <span className="material-symbols-outlined text-[15px]">laptop_mac</span>
+                      <span>Laptop</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => applyDevicePreset('monitor')}
+                      className={`h-8 px-2.5 rounded-lg border text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-all ${
+                        deviceType === 'Monitor / PC' && selectedAssetCode === '__custom__'
+                          ? 'bg-[#426086] text-white border-[#426086] shadow-xs'
+                          : 'bg-white text-[#0b1c30] border-[#cbdbf5] hover:bg-[#eff4ff]'
+                      }`}
+                    >
+                      <span className="material-symbols-outlined text-[15px]">desktop_windows</span>
+                      <span>Monitor / PC</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => applyDevicePreset('catalog')}
+                      className={`h-8 px-2.5 rounded-lg border text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-all ${
+                        selectedAssetCode !== '__custom__'
+                          ? 'bg-[#009299] text-white border-[#009299] shadow-xs'
+                          : 'bg-white text-[#0b1c30] border-[#cbdbf5] hover:bg-[#eff4ff]'
+                      }`}
+                    >
+                      <span className="material-symbols-outlined text-[15px]">inventory_2</span>
+                      <span>From Catalog</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="sm:col-span-2">
-                  <label className="block font-bold text-[#0b1c30] mb-1">Select Catalog Asset (or Custom)</label>
+                  <label className="block font-bold text-[#0b1c30] mb-1">Select Catalog Asset (or Enter New Phone / Laptop / Hardware)</label>
                   <select
                     value={selectedAssetCode}
                     onChange={(e) => {
@@ -574,15 +744,16 @@ export const PermanentAllocationsView: React.FC<PermanentAllocationsViewProps> =
                         if (found) {
                           setCustomAssetCode(found.code);
                           setAssetName(found.name);
+                          setDeviceType('Catalog Asset');
                         }
                       }
                     }}
                     className="w-full h-9 px-3 rounded-lg border border-[#cbdbf5] bg-white font-semibold"
                   >
-                    <option value="__custom__">-- Enter Custom SKU / Asset Manually --</option>
+                    <option value="__custom__">-- Custom / New Device (Phone, Laptop, Tablet, Monitor, etc.) --</option>
                     {assets.map((a) => (
                       <option key={a.code} value={a.code}>
-                        {a.code} — {a.name}
+                        {a.code} — {a.name} ({a.availableQuantity} avail)
                       </option>
                     ))}
                   </select>
@@ -598,7 +769,7 @@ export const PermanentAllocationsView: React.FC<PermanentAllocationsViewProps> =
                       setSelectedAssetCode('__custom__');
                       setCustomAssetCode(e.target.value);
                     }}
-                    placeholder="e.g. AST-0036"
+                    placeholder={deviceType === 'Phone' ? 'e.g. PHN-2041' : deviceType === 'Laptop' ? 'e.g. LPT-4012' : 'e.g. AST-0036'}
                     className="w-full h-9 px-3 rounded-lg border border-[#cbdbf5] font-mono font-bold bg-[#eff4ff]/40 focus:bg-white"
                   />
                 </div>
@@ -616,43 +787,98 @@ export const PermanentAllocationsView: React.FC<PermanentAllocationsViewProps> =
                 </div>
 
                 <div className="sm:col-span-2">
-                  <label className="block font-bold text-[#0b1c30] mb-1">Asset Description *</label>
+                  <label className="block font-bold text-[#0b1c30] mb-1">
+                    Device / Asset Name &amp; Model *
+                  </label>
                   <input
                     type="text"
                     required
                     value={assetName}
                     onChange={(e) => setAssetName(e.target.value)}
-                    placeholder='e.g. Samsung 27" Curved FHD Monitor (LS27D388GAWXXL)'
+                    placeholder={
+                      deviceType === 'Phone'
+                        ? 'e.g. Samsung Galaxy S24 / iPhone 15 / OnePlus Nord (Official Phone)'
+                        : deviceType === 'Laptop'
+                        ? 'e.g. HP ProBook 450 G10 / Dell Latitude 5440 / MacBook Air M2'
+                        : 'e.g. Samsung 27" Curved FHD Monitor (LS27D388GAWXXL)'
+                    }
                     className="w-full h-9 px-3 rounded-lg border border-[#cbdbf5] bg-[#eff4ff]/40 focus:bg-white font-semibold"
                   />
                 </div>
 
-                <div>
-                  <label className="block font-bold text-[#0b1c30] mb-1">Assigned Custodian *</label>
+                <div className="sm:col-span-2">
+                  <label className="block font-bold text-[#0b1c30] mb-1">
+                    Serial Number / IMEI (Optional — Recommended for Phones &amp; Laptops)
+                  </label>
                   <input
-                    list="perm-custodian-list"
+                    type="text"
+                    value={serialNumber}
+                    onChange={(e) => setSerialNumber(e.target.value)}
+                    placeholder={
+                      deviceType === 'Phone'
+                        ? 'e.g. IMEI 358921094827162'
+                        : 'e.g. S/N 5CD3428KLM / Service Tag'
+                    }
+                    className="w-full h-9 px-3 rounded-lg border border-[#cbdbf5] font-mono bg-[#eff4ff]/40 focus:bg-white"
+                  />
+                </div>
+
+                {/* Grouped Faculty & Staff Selector */}
+                <div className="sm:col-span-2">
+                  <label className="block font-bold text-[#0b1c30] mb-1">
+                    Allocate To (Select Any Faculty Member or Office Staff) *
+                  </label>
+                  <select
+                    value={selectedCustodianKey}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setSelectedCustodianKey(val);
+                      if (val === '__custom__') {
+                        setCustodianName('');
+                        setCustodianEmail('');
+                      } else {
+                        const matched = allCustodians.find((u) => u.email === val);
+                        if (matched) {
+                          setCustodianName(matched.name);
+                          setCustodianEmail(matched.email);
+                          setCustodianDept(matched.department || 'Academic Faculty');
+                          setVenue(matched.room || `${matched.name} Cabin / Department Office`);
+                        }
+                      }
+                    }}
+                    className="w-full h-9 px-3 rounded-lg border border-[#cbdbf5] bg-white font-semibold"
+                  >
+                    <optgroup label={`Faculty Members (${facultyCustodians.length})`}>
+                      {facultyCustodians.map((f) => (
+                        <option key={f.id || f.email} value={f.email}>
+                          {f.name} — {f.businessRole || f.designation || 'Faculty'} ({f.email})
+                        </option>
+                      ))}
+                    </optgroup>
+                    <optgroup label={`Admin & Office Staff (${adminCustodians.length})`}>
+                      {adminCustodians.map((a) => (
+                        <option key={a.id || a.email} value={a.email}>
+                          {a.name} — {a.businessRole || a.designation || 'Admin'} ({a.email})
+                        </option>
+                      ))}
+                    </optgroup>
+                    <option value="__custom__">+ Enter Custom Faculty / Staff Name Manually</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block font-bold text-[#0b1c30] mb-1">Custodian Full Name *</label>
+                  <input
+                    type="text"
                     required
                     value={custodianName}
                     onChange={(e) => {
-                      const val = e.target.value;
-                      setCustodianName(val);
-                      const matched = allCustodians.find(
-                        (u) => u.name.toLowerCase() === val.toLowerCase().trim()
-                      );
-                      if (matched) {
-                        setCustodianEmail(matched.email);
-                        setCustodianDept(matched.department);
-                        if (matched.room && !venue) setVenue(matched.room);
-                      }
+                      setSelectedCustodianKey('__custom__');
+                      setCustodianName(e.target.value);
                     }}
-                    placeholder="e.g. Malay Aggarwal"
+                    placeholder="e.g. Priyanka Sharma"
                     className="w-full h-9 px-3 rounded-lg border border-[#cbdbf5] bg-[#eff4ff]/40 focus:bg-white font-semibold"
                   />
-                  <datalist id="perm-custodian-list">
-                    {allCustodians.map((u) => (
-                      <option key={u.id || u.email} value={u.name} />
-                    ))}
-                  </datalist>
                 </div>
 
                 <div>
@@ -661,19 +887,19 @@ export const PermanentAllocationsView: React.FC<PermanentAllocationsViewProps> =
                     type="email"
                     value={custodianEmail}
                     onChange={(e) => setCustodianEmail(e.target.value)}
-                    placeholder="malay@sunstone.in"
+                    placeholder="faculty@sunstone.in"
                     className="w-full h-9 px-3 rounded-lg border border-[#cbdbf5] bg-[#eff4ff]/40 focus:bg-white font-mono"
                   />
                 </div>
 
                 <div className="sm:col-span-2">
-                  <label className="block font-bold text-[#0b1c30] mb-1">Dedicated Venue / Office / Room *</label>
+                  <label className="block font-bold text-[#0b1c30] mb-1">Dedicated Venue / Cabin / Office *</label>
                   <input
                     type="text"
                     required
                     value={venue}
                     onChange={(e) => setVenue(e.target.value)}
-                    placeholder="e.g. Main Admin Building, Suite 101 (Malay Sir Office)"
+                    placeholder="e.g. Faculty Cabin 204 / Computer Science Dept"
                     className="w-full h-9 px-3 rounded-lg border border-[#cbdbf5] bg-[#eff4ff]/40 focus:bg-white"
                   />
                 </div>
@@ -684,7 +910,7 @@ export const PermanentAllocationsView: React.FC<PermanentAllocationsViewProps> =
                     type="text"
                     value={grantId}
                     onChange={(e) => setGrantId(e.target.value)}
-                    placeholder="RES-GRANT-2025"
+                    placeholder="PERM-GRANT-2026"
                     className="w-full h-9 px-3 rounded-lg border border-[#cbdbf5] font-mono bg-[#eff4ff]/40 focus:bg-white"
                   />
                 </div>
@@ -713,36 +939,52 @@ export const PermanentAllocationsView: React.FC<PermanentAllocationsViewProps> =
                   />
                 </div>
 
+                {!editingRecord && selectedAssetCode === '__custom__' && (
+                  <label className="sm:col-span-2 flex items-center gap-2.5 p-2.5 rounded-lg bg-emerald-50/70 border border-emerald-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={registerInCatalog}
+                      onChange={(e) => setRegisterInCatalog(e.target.checked)}
+                      className="w-4 h-4 accent-[#009299] cursor-pointer"
+                    />
+                    <span className="text-[11px] font-semibold text-emerald-950">
+                      Also add this new {deviceType.toLowerCase()} to Browse Catalog &amp; Barcodes (marked as Permanently Allotted)
+                    </span>
+                  </label>
+                )}
+
                 <div className="sm:col-span-2">
-                  <label className="block font-bold text-[#0b1c30] mb-1">Notes / Serial Number Remarks</label>
+                  <label className="block font-bold text-[#0b1c30] mb-1">Notes / Charger / Accessories Remarks</label>
                   <textarea
                     rows={2}
                     value={remarks}
                     onChange={(e) => setRemarks(e.target.value)}
-                    placeholder="Serial number, adapter specs, or custody notes..."
+                    placeholder="Charger included, laptop bag, SIM slot details, or custody notes..."
                     className="w-full p-2.5 rounded-lg border border-[#cbdbf5] bg-[#eff4ff]/40 focus:bg-white resize-none"
                   />
                 </div>
               </div>
-
-              <div className="flex items-center justify-end gap-2 pt-3 border-t border-[#e5eeff]">
-                <button
-                  type="button"
-                  onClick={() => setIsAddEditOpen(false)}
-                  className="px-4 py-2 rounded-lg border border-[#cbdbf5] font-semibold text-[#44474c] hover:bg-[#eff4ff] cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={saving}
-                  className="px-4 py-2 rounded-lg bg-[#0e1c2f] hover:bg-[#426086] text-white font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
-                >
-                  <span className="material-symbols-outlined text-[16px]">save</span>
-                  <span>{saving ? 'Saving...' : editingRecord ? 'Update Allocation' : 'Save Permanent Allocation'}</span>
-                </button>
-              </div>
             </form>
+
+            {/* Sticky Modal Footer — always visible on laptop & mobile screens */}
+            <div className="px-6 py-3.5 border-t border-[#e5eeff] bg-[#f8fafd] flex items-center justify-end gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setIsAddEditOpen(false)}
+                className="px-4 py-2 rounded-lg border border-[#cbdbf5] font-semibold text-xs text-[#44474c] hover:bg-[#eff4ff] cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                form="perm-alloc-form"
+                disabled={saving}
+                className="px-4 py-2 rounded-lg bg-[#0e1c2f] hover:bg-[#426086] text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-60 shadow-sm"
+              >
+                <span className="material-symbols-outlined text-[16px]">save</span>
+                <span>{saving ? 'Saving...' : editingRecord ? 'Update Allocation' : 'Save Permanent Allocation'}</span>
+              </button>
+            </div>
           </div>
         </div>
       )}

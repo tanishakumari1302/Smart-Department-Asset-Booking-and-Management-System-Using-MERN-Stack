@@ -5,7 +5,9 @@ import {
   Department,
   Role,
   StaffMember,
+  TempAdminDelegation,
   buildMergedStaffLists,
+  isDelegationCurrentlyActive,
 } from '../types';
 
 interface UserManagementViewProps {
@@ -59,6 +61,12 @@ interface UserManagementViewProps {
   onDeleteDepartment?: (deptId: string) => Promise<void>;
   onOpenAuthModal?: () => void;
   onOpenAcademicSettingsModal?: () => void;
+  tempAdminDelegations?: TempAdminDelegation[];
+  onSaveTempAdminDelegations?: (
+    delegations: TempAdminDelegation[],
+    auditAction?: string,
+    auditDesc?: string
+  ) => Promise<void>;
   showToast?: (text: string, type: 'success' | 'warning' | 'info') => void;
 }
 
@@ -79,9 +87,11 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
   onUpdateDepartment,
   onDeleteDepartment,
   onOpenAcademicSettingsModal,
+  tempAdminDelegations = [],
+  onSaveTempAdminDelegations,
   showToast,
 }) => {
-  const [activeSubTab, setActiveSubTab] = useState<'registered' | 'directory' | 'departments'>('registered');
+  const [activeSubTab, setActiveSubTab] = useState<'registered' | 'directory' | 'departments' | 'temp-admin'>('registered');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedRoleFilter, setSelectedRoleFilter] = useState<string>('all');
   const [selectedDeptFilter, setSelectedDeptFilter] = useState<string>('all');
@@ -135,6 +145,22 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
   const [pendingSelections, setPendingSelections] = useState<{
     [userId: string]: { role: Role; department: string };
   }>({});
+
+  // Temporary / Acting Admin Delegation form state
+  const [tempSourceKey, setTempSourceKey] = useState<string>('__third_party__');
+  const [tempName, setTempName] = useState('');
+  const [tempEmail, setTempEmail] = useState('');
+  const [tempDept, setTempDept] = useState('Acting Administration & Approvals');
+  const [tempDurationMode, setTempDurationMode] = useState<'4h' | '1d' | '3d' | '7d' | 'custom'>('1d');
+  const [tempCustomExpiry, setTempCustomExpiry] = useState(() => {
+    const d = new Date(Date.now() + 24 * 60 * 60 * 1000);
+    return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+  });
+  const [tempReason, setTempReason] = useState(
+    'Acting Admin for Request Approvals while Malay & Arpit are unavailable'
+  );
+  const [savingTempAdmin, setSavingTempAdmin] = useState(false);
+  const [confirmDeleteTempId, setConfirmDeleteTempId] = useState<string | null>(null);
 
   const isAdmin = currentUser?.role === 'admin';
 
@@ -509,6 +535,175 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
     }
   };
 
+  // Live Active vs Past Temporary Admin Delegations
+  const activeTempDelegations = useMemo(
+    () => tempAdminDelegations.filter((d) => isDelegationCurrentlyActive(d)),
+    [tempAdminDelegations]
+  );
+  const pastTempDelegations = useMemo(
+    () => tempAdminDelegations.filter((d) => !isDelegationCurrentlyActive(d)),
+    [tempAdminDelegations]
+  );
+
+  const formatExpiryReadable = (iso: string) => {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso;
+    return d.toLocaleString('en-IN', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  };
+
+  const getRemainingLabel = (iso: string) => {
+    const diffMs = new Date(iso).getTime() - Date.now();
+    if (diffMs <= 0) return 'Expired';
+    const totalMins = Math.floor(diffMs / 60000);
+    if (totalMins < 60) return `${totalMins}m left`;
+    const totalHours = Math.floor(totalMins / 60);
+    if (totalHours < 48) return `${totalHours}h ${totalMins % 60}m left`;
+    const days = Math.floor(totalHours / 24);
+    const remH = totalHours % 24;
+    return `${days}d ${remH}h left`;
+  };
+
+  const handleGrantTempAdmin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onSaveTempAdminDelegations) return;
+    const cleanName = tempName.trim();
+    const cleanEmail = tempEmail.trim().toLowerCase();
+    if (!cleanName || !cleanEmail || !cleanEmail.includes('@')) {
+      if (showToast) showToast('Please enter a valid Name and Email address for Acting Admin.', 'warning');
+      return;
+    }
+
+    const nowMs = Date.now();
+    let expiresMs = nowMs + 24 * 60 * 60 * 1000;
+    if (tempDurationMode === '4h') expiresMs = nowMs + 4 * 60 * 60 * 1000;
+    else if (tempDurationMode === '1d') expiresMs = nowMs + 24 * 60 * 60 * 1000;
+    else if (tempDurationMode === '3d') expiresMs = nowMs + 3 * 24 * 60 * 60 * 1000;
+    else if (tempDurationMode === '7d') expiresMs = nowMs + 7 * 24 * 60 * 60 * 1000;
+    else if (tempDurationMode === 'custom') {
+      const parsed = new Date(tempCustomExpiry).getTime();
+      if (Number.isNaN(parsed) || parsed <= nowMs + 5 * 60 * 1000) {
+        if (showToast) showToast('Please pick a future expiry date & time (at least 5 minutes from now).', 'warning');
+        return;
+      }
+      expiresMs = parsed;
+    }
+
+    const newEntry: TempAdminDelegation = {
+      id: `tadm_${Date.now()}_${Math.floor(Math.random() * 900 + 100)}`,
+      delegateName: cleanName,
+      delegateEmail: cleanEmail,
+      delegateDepartment: tempDept.trim() || 'Acting Administration & Approvals',
+      delegateDesignation: 'Acting Admin (Temporary Access)',
+      grantedByName: currentUser?.name || 'Admin',
+      grantedByEmail: currentUser?.email || '',
+      reason: tempReason.trim() || 'Temporary Admin delegation for approvals & operations',
+      startsAt: new Date(nowMs).toISOString(),
+      expiresAt: new Date(expiresMs).toISOString(),
+      active: true,
+      createdAt: new Date(nowMs).toISOString(),
+    };
+
+    // Deactivate any older active record for same email to keep 1 clean active delegation per email
+    const updatedList: TempAdminDelegation[] = [
+      newEntry,
+      ...tempAdminDelegations.map((d) =>
+        d.delegateEmail.toLowerCase() === cleanEmail && d.active
+          ? { ...d, active: false, revokedAt: new Date(nowMs).toISOString(), revokedBy: currentUser?.name || 'Admin' }
+          : d
+      ),
+    ];
+
+    setSavingTempAdmin(true);
+    try {
+      await onSaveTempAdminDelegations(
+        updatedList,
+        'TEMP_ADMIN_GRANTED',
+        `${currentUser?.name || 'Admin'} granted Acting Admin access to ${cleanName} (${cleanEmail}) until ${formatExpiryReadable(newEntry.expiresAt)}`
+      );
+      if (showToast) {
+        showToast(
+          `Granted Temporary Admin access to ${cleanName} until ${formatExpiryReadable(newEntry.expiresAt)}`,
+          'success'
+        );
+      }
+      setTempSourceKey('__third_party__');
+      setTempName('');
+      setTempEmail('');
+    } catch (err: any) {
+      if (showToast) showToast(err.message || 'Failed to grant temporary admin access', 'warning');
+    } finally {
+      setSavingTempAdmin(false);
+    }
+  };
+
+  const handleRevokeTempAdmin = async (target: TempAdminDelegation) => {
+    if (!onSaveTempAdminDelegations) return;
+    const nowIso = new Date().toISOString();
+    const updated = tempAdminDelegations.map((d) =>
+      d.id === target.id
+        ? { ...d, active: false, revokedAt: nowIso, revokedBy: currentUser?.name || 'Admin' }
+        : d
+    );
+    try {
+      await onSaveTempAdminDelegations(
+        updated,
+        'TEMP_ADMIN_REVOKED',
+        `${currentUser?.name || 'Admin'} revoked Acting Admin access for ${target.delegateName} (${target.delegateEmail})`
+      );
+      if (showToast) showToast(`Revoked Acting Admin access for ${target.delegateName}`, 'info');
+    } catch (err: any) {
+      if (showToast) showToast(err.message || 'Failed to revoke access', 'warning');
+    }
+  };
+
+  const handleExtendTempAdmin = async (target: TempAdminDelegation, extraHours: number) => {
+    if (!onSaveTempAdminDelegations) return;
+    const baseMs = Math.max(Date.now(), new Date(target.expiresAt).getTime());
+    const nextExpiryIso = new Date(baseMs + extraHours * 60 * 60 * 1000).toISOString();
+    const updated = tempAdminDelegations.map((d) =>
+      d.id === target.id
+        ? { ...d, active: true, revokedAt: undefined, revokedBy: undefined, expiresAt: nextExpiryIso }
+        : d
+    );
+    try {
+      await onSaveTempAdminDelegations(
+        updated,
+        'TEMP_ADMIN_EXTENDED',
+        `${currentUser?.name || 'Admin'} extended Acting Admin access for ${target.delegateName} until ${formatExpiryReadable(nextExpiryIso)}`
+      );
+      if (showToast) {
+        showToast(
+          `Extended Acting Admin access for ${target.delegateName} until ${formatExpiryReadable(nextExpiryIso)}`,
+          'success'
+        );
+      }
+    } catch (err: any) {
+      if (showToast) showToast(err.message || 'Failed to extend access', 'warning');
+    }
+  };
+
+  const handleDeleteTempAdminRecord = async (target: TempAdminDelegation) => {
+    if (!onSaveTempAdminDelegations) return;
+    const updated = tempAdminDelegations.filter((d) => d.id !== target.id);
+    try {
+      await onSaveTempAdminDelegations(
+        updated,
+        'TEMP_ADMIN_RECORD_DELETED',
+        `${currentUser?.name || 'Admin'} removed delegation record for ${target.delegateName}`
+      );
+      setConfirmDeleteTempId(null);
+      if (showToast) showToast(`Removed delegation record for ${target.delegateName}`, 'info');
+    } catch (err: any) {
+      if (showToast) showToast(err.message || 'Failed to delete record', 'warning');
+    }
+  };
+
   return (
     <div className="flex flex-col w-full gap-5 text-[#0b1c30]">
       {/* Page Title & Top Actions */}
@@ -563,6 +758,23 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
               <span>Bulk Import</span>
             </button>
 
+            {onSaveTempAdminDelegations && (
+              <button
+                type="button"
+                onClick={() => setActiveSubTab('temp-admin')}
+                className="h-9 px-3.5 rounded-lg bg-amber-600 text-white text-xs font-bold shadow-sm hover:bg-amber-700 transition-all flex items-center gap-1.5 cursor-pointer"
+                title="Delegate temporary Acting Admin access when Malay or Arpit are unavailable"
+              >
+                <span className="material-symbols-outlined text-[18px]">admin_panel_settings</span>
+                <span>+ Grant Temp Admin</span>
+                {activeTempDelegations.length > 0 && (
+                  <span className="px-1.5 py-0.2 rounded-full bg-white/20 text-[10px] font-bold">
+                    {activeTempDelegations.length}
+                  </span>
+                )}
+              </button>
+            )}
+
             {onOpenAcademicSettingsModal && (
               <button
                 type="button"
@@ -578,7 +790,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
         )}
       </div>
 
-      {/* Sub Tabs: Registered Accounts | Staff Directory | Departments */}
+      {/* Sub Tabs: Registered Accounts | Staff Directory | Departments | Temporary Admin Access */}
       <div className="flex items-center flex-wrap gap-2 border-b border-[#e5eeff] pb-1">
         <button
           type="button"
@@ -622,6 +834,30 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
         >
           <span className="material-symbols-outlined text-[18px]">apartment</span>
           <span>Departments ({departments.length})</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveSubTab('temp-admin')}
+          className={`flex items-center gap-2 px-4 py-2 text-xs font-bold rounded-lg transition-all cursor-pointer ${
+            activeSubTab === 'temp-admin'
+              ? 'bg-amber-600 text-white shadow-sm'
+              : 'text-amber-800 bg-amber-50/70 hover:bg-amber-100/70 border border-amber-200/80'
+          }`}
+        >
+          <span className="material-symbols-outlined text-[18px]">schedule_send</span>
+          <span>Temporary Admin Access</span>
+          <span
+            className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+              activeSubTab === 'temp-admin'
+                ? 'bg-white/20 text-white'
+                : activeTempDelegations.length > 0
+                ? 'bg-emerald-600 text-white'
+                : 'bg-amber-200/80 text-amber-900'
+            }`}
+          >
+            {activeTempDelegations.length} Active
+          </span>
         </button>
       </div>
 
@@ -789,54 +1025,56 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
         </div>
       )}
 
-      {/* FILTER BAR */}
-      <div className="bg-white rounded-xl shadow-sm border border-[#e5eeff] p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
-        <div className="relative flex-1 max-w-md">
-          <span className="material-symbols-outlined absolute left-3 top-2.5 text-[#44474c] text-[18px]">
-            search
-          </span>
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder={
-              activeSubTab === 'departments'
-                ? 'Search departments by name, code, block or HOD...'
-                : 'Search by name, email, department or designation...'
-            }
-            className="w-full h-9 pl-9 pr-3 rounded-lg bg-[#eff4ff]/50 border border-[#cbdbf5] text-xs placeholder:text-[#44474c] focus:outline-none focus:ring-1 focus:ring-[#009299] focus:bg-white text-[#0b1c30]"
-          />
-        </div>
-
-        {activeSubTab !== 'departments' && (
-          <div className="flex items-center flex-wrap gap-2">
-            <select
-              value={selectedRoleFilter}
-              onChange={(e) => setSelectedRoleFilter(e.target.value)}
-              className="h-9 px-3 rounded-lg bg-white border border-[#cbdbf5] text-xs font-semibold text-[#0b1c30] shadow-sm"
-            >
-              <option value="all">All Roles</option>
-              <option value="admin">Admin / Office Staff</option>
-              <option value="hod">HOD / Dept Head</option>
-              <option value="faculty">Faculty</option>
-              <option value="tech">Tech Staff</option>
-            </select>
-
-            <select
-              value={selectedDeptFilter}
-              onChange={(e) => setSelectedDeptFilter(e.target.value)}
-              className="h-9 px-3 rounded-lg bg-white border border-[#cbdbf5] text-xs font-semibold text-[#0b1c30] shadow-sm max-w-[220px] truncate"
-            >
-              <option value="all">All Departments</option>
-              {deptNames.map((d) => (
-                <option key={d} value={d}>
-                  {d}
-                </option>
-              ))}
-            </select>
+      {/* FILTER BAR (hidden on Temporary Admin tab) */}
+      {activeSubTab !== 'temp-admin' && (
+        <div className="bg-white rounded-xl shadow-sm border border-[#e5eeff] p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
+          <div className="relative flex-1 max-w-md">
+            <span className="material-symbols-outlined absolute left-3 top-2.5 text-[#44474c] text-[18px]">
+              search
+            </span>
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder={
+                activeSubTab === 'departments'
+                  ? 'Search departments by name, code, block or HOD...'
+                  : 'Search by name, email, department or designation...'
+              }
+              className="w-full h-9 pl-9 pr-3 rounded-lg bg-[#eff4ff]/50 border border-[#cbdbf5] text-xs placeholder:text-[#44474c] focus:outline-none focus:ring-1 focus:ring-[#009299] focus:bg-white text-[#0b1c30]"
+            />
           </div>
-        )}
-      </div>
+
+          {activeSubTab !== 'departments' && (
+            <div className="flex items-center flex-wrap gap-2">
+              <select
+                value={selectedRoleFilter}
+                onChange={(e) => setSelectedRoleFilter(e.target.value)}
+                className="h-9 px-3 rounded-lg bg-white border border-[#cbdbf5] text-xs font-semibold text-[#0b1c30] shadow-sm"
+              >
+                <option value="all">All Roles</option>
+                <option value="admin">Admin / Office Staff</option>
+                <option value="hod">HOD / Dept Head</option>
+                <option value="faculty">Faculty</option>
+                <option value="tech">Tech Staff</option>
+              </select>
+
+              <select
+                value={selectedDeptFilter}
+                onChange={(e) => setSelectedDeptFilter(e.target.value)}
+                className="h-9 px-3 rounded-lg bg-white border border-[#cbdbf5] text-xs font-semibold text-[#0b1c30] shadow-sm max-w-[220px] truncate"
+              >
+                <option value="all">All Departments</option>
+                {deptNames.map((d) => (
+                  <option key={d} value={d}>
+                    {d}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* SUB-TAB 1: ACTIVE PERSONNEL (WITH INLINE EDIT & REMOVE) */}
       {activeSubTab === 'registered' && (
@@ -1266,6 +1504,378 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
               </tbody>
             </table>
           </div>
+        </div>
+      )}
+
+      {/* SUB-TAB 4: TEMPORARY / ACTING ADMIN DELEGATION */}
+      {activeSubTab === 'temp-admin' && (
+        <div className="flex flex-col gap-5">
+          {/* Info Banner */}
+          <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-amber-600 text-white flex items-center justify-center shrink-0 shadow-xs">
+                <span className="material-symbols-outlined text-[22px]">schedule_send</span>
+              </div>
+              <div>
+                <h2 className="text-sm font-bold text-amber-950">
+                  Temporary / Acting Admin Access Delegation (Hours or Days)
+                </h2>
+                <p className="text-xs text-amber-900/90 mt-0.5 leading-relaxed">
+                  When <strong>Malay Aggarwal</strong> or <strong>Arpit Singh</strong> are unavailable, grant time-bound Acting Admin access to any Faculty member or 3rd-party coordinator. They can sign in to the Admin Portal, open <strong>Request Approvals</strong>, approve/reject requests, and manage assets until the timer auto-expires or is revoked.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <span className="px-3 py-1.5 rounded-lg bg-white border border-amber-300 text-amber-950 text-xs font-bold">
+                {activeTempDelegations.length} Active Now
+              </span>
+            </div>
+          </div>
+
+          {/* Grant Temporary Admin Form */}
+          {isAdmin && onSaveTempAdminDelegations && (
+            <form
+              onSubmit={handleGrantTempAdmin}
+              className="bg-white rounded-xl shadow-sm border border-[#cbdbf5] p-5 flex flex-col gap-4 text-xs"
+            >
+              <div className="flex items-center justify-between pb-2 border-b border-[#e5eeff]">
+                <div className="flex items-center gap-2">
+                  <span className="material-symbols-outlined text-amber-600 text-[20px]">person_add</span>
+                  <h3 className="text-sm font-bold text-[#0b1c30]">
+                    Delegate Temporary Admin Access (Faculty or 3rd-Party Person)
+                  </h3>
+                </div>
+                <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-[#eff4ff] text-[#426086]">
+                  Auto-Expires Automatically
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                <div className="md:col-span-2">
+                  <label className="block font-bold text-[#0b1c30] mb-1">
+                    Select Person (Existing Faculty / Staff OR 3rd-Party External Person)
+                  </label>
+                  <select
+                    value={tempSourceKey}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setTempSourceKey(val);
+                      if (val === '__third_party__') {
+                        setTempName('');
+                        setTempEmail('');
+                        setTempDept('Acting Administration & Approvals');
+                      } else {
+                        const matched = allSystemUsers.find((u) => u.email.toLowerCase() === val.toLowerCase());
+                        if (matched) {
+                          setTempName(matched.name);
+                          setTempEmail(matched.email);
+                          setTempDept(matched.department || 'Acting Administration & Approvals');
+                        }
+                      }
+                    }}
+                    className="w-full h-9 px-3 rounded-lg border border-[#cbdbf5] bg-white font-semibold"
+                  >
+                    <option value="__third_party__">
+                      + 3rd-Party / External Coordinator (Enter Name &amp; Email Manually)
+                    </option>
+                    <optgroup label={`Faculty Members (${mergedLists.faculty.length})`}>
+                      {mergedLists.faculty.map((f) => (
+                        <option key={f.id || f.email} value={f.email}>
+                          {f.name} — {f.businessRole || f.designation || 'Faculty'} ({f.email})
+                        </option>
+                      ))}
+                    </optgroup>
+                    <optgroup label={`Other Staff / Users (${mergedLists.admins.length})`}>
+                      {mergedLists.admins.map((a) => (
+                        <option key={a.id || a.email} value={a.email}>
+                          {a.name} — {a.businessRole || a.designation || 'Admin'} ({a.email})
+                        </option>
+                      ))}
+                    </optgroup>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block font-bold text-[#0b1c30] mb-1">Acting Admin Full Name *</label>
+                  <input
+                    type="text"
+                    required
+                    value={tempName}
+                    onChange={(e) => setTempName(e.target.value)}
+                    placeholder="e.g. Rahul Verma / Priyanka Sharma"
+                    className="w-full h-9 px-3 rounded-lg border border-[#cbdbf5] bg-[#eff4ff]/40 focus:bg-white font-semibold"
+                  />
+                </div>
+
+                <div>
+                  <label className="block font-bold text-[#0b1c30] mb-1">Acting Admin Email *</label>
+                  <input
+                    type="email"
+                    required
+                    value={tempEmail}
+                    onChange={(e) => setTempEmail(e.target.value)}
+                    placeholder="e.g. coordinator@sunstone.in"
+                    className="w-full h-9 px-3 rounded-lg border border-[#cbdbf5] bg-[#eff4ff]/40 focus:bg-white font-mono"
+                  />
+                </div>
+
+                <div className="md:col-span-2">
+                  <label className="block font-bold text-[#0b1c30] mb-1.5">
+                    Access Validity Duration *
+                  </label>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {(
+                      [
+                        { id: '4h', label: '4 Hours' },
+                        { id: '1d', label: '1 Day (24h)' },
+                        { id: '3d', label: '3 Days' },
+                        { id: '7d', label: '7 Days' },
+                        { id: 'custom', label: 'Custom Date & Time' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setTempDurationMode(opt.id)}
+                        className={`h-8 px-3 rounded-lg text-xs font-bold border transition-all cursor-pointer ${
+                          tempDurationMode === opt.id
+                            ? 'bg-amber-600 text-white border-amber-600 shadow-xs'
+                            : 'bg-[#f8fafd] text-[#0b1c30] border-[#cbdbf5] hover:bg-[#eff4ff]'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                  {tempDurationMode === 'custom' && (
+                    <div className="mt-2.5 max-w-xs">
+                      <label className="block text-[11px] font-semibold text-[#426086] mb-1">
+                        Expires Automatically At:
+                      </label>
+                      <input
+                        type="datetime-local"
+                        value={tempCustomExpiry}
+                        onChange={(e) => setTempCustomExpiry(e.target.value)}
+                        className="w-full h-9 px-3 rounded-lg border border-[#cbdbf5] bg-white font-mono text-xs"
+                      />
+                    </div>
+                  )}
+                </div>
+
+                <div>
+                  <label className="block font-bold text-[#0b1c30] mb-1">Department / Office Label</label>
+                  <input
+                    type="text"
+                    value={tempDept}
+                    onChange={(e) => setTempDept(e.target.value)}
+                    placeholder="Acting Administration & Approvals"
+                    className="w-full h-9 px-3 rounded-lg border border-[#cbdbf5] bg-[#eff4ff]/40 focus:bg-white"
+                  />
+                </div>
+
+                <div>
+                  <label className="block font-bold text-[#0b1c30] mb-1">Handover Reason / Note</label>
+                  <input
+                    type="text"
+                    value={tempReason}
+                    onChange={(e) => setTempReason(e.target.value)}
+                    placeholder="Acting Admin for Request Approvals while Malay & Arpit are unavailable"
+                    className="w-full h-9 px-3 rounded-lg border border-[#cbdbf5] bg-[#eff4ff]/40 focus:bg-white"
+                  />
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between pt-2 border-t border-[#e5eeff]">
+                <span className="text-[11px] text-[#72777f]">
+                  Delegated user immediately appears in Admin Portal login &amp; can approve/reject faculty requests.
+                </span>
+                <button
+                  type="submit"
+                  disabled={savingTempAdmin}
+                  className="h-9 px-4 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold flex items-center gap-1.5 shadow-sm cursor-pointer disabled:opacity-60"
+                >
+                  <span className="material-symbols-outlined text-[17px]">verified_user</span>
+                  <span>{savingTempAdmin ? 'Granting...' : 'Grant Acting Admin Access'}</span>
+                </button>
+              </div>
+            </form>
+          )}
+
+          {/* Active Delegations Table */}
+          <div className="bg-white rounded-xl shadow-sm border border-[#e5eeff] p-5 flex flex-col gap-3">
+            <div className="flex items-center justify-between pb-2 border-b border-[#e5eeff]">
+              <div>
+                <h3 className="text-sm font-bold text-[#0b1c30]">Active Acting Admins</h3>
+                <p className="text-xs text-[#72777f]">
+                  These people currently have live Admin access (Request Approvals, Stock, Permanent Allocations, Users).
+                </p>
+              </div>
+              <span className="px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-bold">
+                {activeTempDelegations.length} Live
+              </span>
+            </div>
+
+            {activeTempDelegations.length === 0 ? (
+              <div className="py-8 text-center text-xs text-[#72777f]">
+                No temporary Acting Admins are active right now. Use the form above when Malay Sir or Arpit Sir are away.
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {activeTempDelegations.map((del) => (
+                  <div
+                    key={del.id}
+                    className="p-4 rounded-xl border-2 border-amber-200 bg-amber-50/40 flex flex-col justify-between gap-3 text-xs"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="font-bold text-sm text-[#0b1c30]">{del.delegateName}</span>
+                          <span className="px-2 py-0.5 rounded-full bg-emerald-600 text-white text-[10px] font-bold">
+                            {getRemainingLabel(del.expiresAt)}
+                          </span>
+                        </div>
+                        <p className="font-mono text-[11px] text-[#004f55] font-semibold mt-0.5">
+                          {del.delegateEmail}
+                        </p>
+                      </div>
+                      <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 text-[10px] font-bold uppercase">
+                        Acting Admin
+                      </span>
+                    </div>
+
+                    <div className="p-2.5 rounded-lg bg-white border border-amber-200/70 space-y-1 text-[11px]">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[#72777f]">Granted By:</span>
+                        <span className="font-bold text-[#0b1c30]">{del.grantedByName}</span>
+                      </div>
+                      <div className="flex items-center justify-between">
+                        <span className="text-[#72777f]">Auto-Expires:</span>
+                        <span className="font-mono font-bold text-amber-800">{formatExpiryReadable(del.expiresAt)}</span>
+                      </div>
+                      {del.reason && (
+                        <p className="text-[#44474c] pt-1 border-t border-[#f1f5f9] italic">
+                          &ldquo;{del.reason}&rdquo;
+                        </p>
+                      )}
+                    </div>
+
+                    {isAdmin && onSaveTempAdminDelegations && (
+                      <div className="flex items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleExtendTempAdmin(del, 24)}
+                          className="h-7 px-2.5 rounded-lg bg-[#eff4ff] hover:bg-[#cbdbf5] text-[#0e1c2f] border border-[#cbdbf5] font-bold text-[11px] flex items-center gap-1 cursor-pointer"
+                        >
+                          <span className="material-symbols-outlined text-[14px]">more_time</span>
+                          <span>+1 Day</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleRevokeTempAdmin(del)}
+                          className="h-7 px-2.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold text-[11px] flex items-center gap-1 cursor-pointer"
+                        >
+                          <span className="material-symbols-outlined text-[14px]">block</span>
+                          <span>Revoke Now</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Past / Expired / Revoked History */}
+          {pastTempDelegations.length > 0 && (
+            <div className="bg-white rounded-xl shadow-sm border border-[#e5eeff] p-5 flex flex-col gap-3">
+              <h3 className="text-sm font-bold text-[#0b1c30]">
+                Expired &amp; Revoked Delegations History ({pastTempDelegations.length})
+              </h3>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="bg-[#eff4ff] text-[#44474c] text-[11px] uppercase tracking-wider h-9">
+                      <th className="px-3 py-2 font-semibold rounded-l-lg">Delegate</th>
+                      <th className="px-3 py-2 font-semibold">Granted By</th>
+                      <th className="px-3 py-2 font-semibold">Validity Ended</th>
+                      <th className="px-3 py-2 font-semibold">Status</th>
+                      <th className="px-3 py-2 font-semibold text-right rounded-r-lg">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#e5eeff]">
+                    {pastTempDelegations.map((del) => {
+                      const wasRevoked = !del.active;
+                      return (
+                        <tr key={del.id} className="hover:bg-[#eff4ff]/30">
+                          <td className="px-3 py-2.5">
+                            <div className="flex flex-col">
+                              <span className="font-bold text-[#0b1c30]">{del.delegateName}</span>
+                              <span className="text-[10px] font-mono text-[#72777f]">{del.delegateEmail}</span>
+                            </div>
+                          </td>
+                          <td className="px-3 py-2.5 text-[#44474c]">{del.grantedByName}</td>
+                          <td className="px-3 py-2.5 font-mono text-[11px] text-[#44474c]">
+                            {formatExpiryReadable(del.revokedAt || del.expiresAt)}
+                          </td>
+                          <td className="px-3 py-2.5">
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                                wasRevoked
+                                  ? 'bg-rose-50 text-rose-700 border border-rose-200'
+                                  : 'bg-gray-100 text-gray-600 border border-gray-200'
+                              }`}
+                            >
+                              {wasRevoked ? 'Revoked' : 'Expired'}
+                            </span>
+                          </td>
+                          <td className="px-3 py-2.5 text-right">
+                            {isAdmin && onSaveTempAdminDelegations && (
+                              <div className="flex items-center justify-end gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => handleExtendTempAdmin(del, 24)}
+                                  className="px-2 py-1 rounded bg-[#eff4ff] hover:bg-[#cbdbf5] text-[#0e1c2f] font-semibold text-[11px] cursor-pointer"
+                                >
+                                  Re-Grant 1 Day
+                                </button>
+                                {confirmDeleteTempId === del.id ? (
+                                  <div className="flex items-center gap-1 bg-rose-50 border border-rose-200 px-1.5 py-0.5 rounded">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDeleteTempAdminRecord(del)}
+                                      className="px-2 py-0.5 rounded bg-rose-600 text-white text-[10px] font-bold cursor-pointer"
+                                    >
+                                      Delete
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmDeleteTempId(null)}
+                                      className="px-1.5 py-0.5 text-[10px] font-semibold cursor-pointer"
+                                    >
+                                      No
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteTempId(del.id)}
+                                    className="p-1 rounded text-rose-600 hover:bg-rose-50 border border-rose-200 cursor-pointer"
+                                    title="Delete History Record"
+                                  >
+                                    <span className="material-symbols-outlined text-[15px]">delete</span>
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
         </div>
       )}
 

@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { User, AcademicSettings, calculateDefaultAcademicYear, NavTab, Booking, Asset, StaffMember, buildMergedStaffLists } from '../types';
+import { User, AcademicSettings, calculateDefaultAcademicYear, NavTab, Booking, Asset, StaffMember, TempAdminDelegation, buildMergedStaffLists, mergeAdminsWithTempDelegates } from '../types';
 import { detectPortalFromUrl } from '../utils/portalUtils';
 import { SharePortalModal } from './SharePortalModal';
 
@@ -34,6 +34,7 @@ interface HeaderProps {
   bookings?: Booking[];
   assets?: Asset[];
   staffDirectory?: StaffMember[];
+  tempAdminDelegations?: TempAdminDelegation[];
   showToast?: (text: string, type: 'success' | 'warning' | 'info') => void;
 }
 
@@ -57,12 +58,16 @@ export const Header: React.FC<HeaderProps> = ({
   bookings,
   assets,
   staffDirectory = [],
+  tempAdminDelegations = [],
   showToast,
 }) => {
-  const { admins: liveAdmins, faculty: liveFaculty } = useMemo(
-    () => buildMergedStaffLists(staffDirectory),
-    [staffDirectory]
-  );
+  const { admins: liveAdmins, faculty: liveFaculty } = useMemo(() => {
+    const base = buildMergedStaffLists(staffDirectory);
+    return {
+      admins: mergeAdminsWithTempDelegates(base.admins, tempAdminDelegations),
+      faculty: base.faculty,
+    };
+  }, [staffDirectory, tempAdminDelegations]);
   const [showNotifications, setShowNotifications] = useState(false);
   const [showUserMenu, setShowUserMenu] = useState(false);
   const [showShareModal, setShowShareModal] = useState(false);
@@ -527,7 +532,9 @@ export const Header: React.FC<HeaderProps> = ({
                   {currentUser?.name || 'User'}
                 </span>
                 <span className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase tracking-wider ${
-                  currentUser?.role === 'admin'
+                  currentUser?.isTempAdmin
+                    ? 'bg-amber-600 text-white'
+                    : currentUser?.role === 'admin'
                     ? 'bg-[#0e1c2f] text-white'
                     : currentUser?.role === 'hod'
                     ? 'bg-[#002022] text-[#009299]'
@@ -535,7 +542,7 @@ export const Header: React.FC<HeaderProps> = ({
                     ? 'bg-[#dce9ff] text-[#004f55]'
                     : 'bg-[#009299] text-white font-bold'
                 }`}>
-                  {currentUser?.role || 'Faculty'}
+                  {currentUser?.isTempAdmin ? 'Acting Admin' : currentUser?.role || 'Faculty'}
                 </span>
               </div>
               <span className="text-[10px] text-[#44474c] truncate max-w-[150px]">
@@ -560,16 +567,23 @@ export const Header: React.FC<HeaderProps> = ({
           {showUserMenu && (
             <div className="absolute right-0 mt-2 w-72 bg-white rounded-xl shadow-xl border border-[#cbdbf5] p-3 flex flex-col gap-2.5 z-50 animate-in fade-in duration-150">
               <div className="flex flex-col pb-2 border-b border-[#e5eeff]">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-bold text-[#0b1c30]">{currentUser?.name}</span>
-                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase bg-[#0e1c2f] text-white">
-                    {currentUser?.role}
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-xs font-bold text-[#0b1c30] truncate">{currentUser?.name}</span>
+                  <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase shrink-0 ${
+                    currentUser?.isTempAdmin ? 'bg-amber-600 text-white' : 'bg-[#0e1c2f] text-white'
+                  }`}>
+                    {currentUser?.isTempAdmin ? 'Acting Admin' : currentUser?.role}
                   </span>
                 </div>
                 <span className="text-[11px] text-[#44474c] font-mono truncate">{currentUser?.email}</span>
                 <span className="text-[10px] text-[#009299] font-mono mt-0.5">
                   ID: {currentUser?.facultyId || 'FAC-MEMBER'}
                 </span>
+                {currentUser?.isTempAdmin && currentUser.tempAdminExpiresAt && (
+                  <span className="text-[10px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-1.5 py-0.5 mt-1 font-semibold">
+                    Temp access until {new Date(currentUser.tempAdminExpiresAt).toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })}
+                  </span>
+                )}
               </div>
 
               <div className="text-[11px] text-[#44474c]">
@@ -666,7 +680,9 @@ export const Header: React.FC<HeaderProps> = ({
                             }`}
                           >
                             <span className="truncate">{staff.name}</span>
-                            <span className="text-[9px] uppercase font-bold text-teal-400">Admin</span>
+                            <span className={`text-[9px] uppercase font-bold ${staff.isTempAdmin ? 'text-amber-500' : 'text-teal-400'}`}>
+                              {staff.isTempAdmin ? 'Acting' : 'Admin'}
+                            </span>
                           </button>
                         ))}
                       </>

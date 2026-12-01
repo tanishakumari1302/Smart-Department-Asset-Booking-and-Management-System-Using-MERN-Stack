@@ -16,6 +16,10 @@ export interface User {
   phone?: string;
   room?: string;
   approvalStatus?: UserApprovalStatus;
+  isTempAdmin?: boolean;
+  tempAdminExpiresAt?: string;
+  tempAdminGrantedBy?: string;
+  tempAdminDelegationId?: string;
   createdAt?: string;
   updatedAt?: string;
 }
@@ -222,6 +226,87 @@ export const DEFAULT_BRANDING: BrandingSettings = {
   collegeSubtitle: 'College Asset Mgmt',
   logoUrl: '',
 };
+
+export interface TempAdminDelegation {
+  id: string;
+  delegateName: string;
+  delegateEmail: string;
+  delegateDepartment?: string;
+  delegateDesignation?: string;
+  grantedByName: string;
+  grantedByEmail?: string;
+  reason: string;
+  startsAt: string;
+  expiresAt: string;
+  active: boolean;
+  revokedAt?: string;
+  revokedBy?: string;
+  createdAt: string;
+}
+
+export function isDelegationCurrentlyActive(
+  d: TempAdminDelegation,
+  nowMs: number = Date.now()
+): boolean {
+  if (!d || !d.active) return false;
+  const startMs = d.startsAt ? Date.parse(d.startsAt) : 0;
+  const endMs = d.expiresAt ? Date.parse(d.expiresAt) : 0;
+  if (!endMs || Number.isNaN(endMs)) return false;
+  if (startMs && !Number.isNaN(startMs) && nowMs < startMs) return false;
+  return nowMs <= endMs;
+}
+
+export function getActiveTempAdminForEmail(
+  email: string | undefined | null,
+  delegations: TempAdminDelegation[] = [],
+  nowMs: number = Date.now()
+): TempAdminDelegation | null {
+  const clean = (email || '').trim().toLowerCase();
+  if (!clean) return null;
+  return (
+    delegations.find(
+      (d) =>
+        (d.delegateEmail || '').trim().toLowerCase() === clean &&
+        isDelegationCurrentlyActive(d, nowMs)
+    ) || null
+  );
+}
+
+export function mergeAdminsWithTempDelegates(
+  baseAdmins: User[],
+  delegations: TempAdminDelegation[] = [],
+  nowMs: number = Date.now()
+): User[] {
+  const result: User[] = [...baseAdmins];
+  const seenEmails = new Set(result.map((u) => (u.email || '').trim().toLowerCase()));
+
+  delegations.forEach((d) => {
+    if (!isDelegationCurrentlyActive(d, nowMs)) return;
+    const emailLower = (d.delegateEmail || '').trim().toLowerCase();
+    if (!emailLower || seenEmails.has(emailLower)) return;
+    seenEmails.add(emailLower);
+    result.push({
+      _id: `temp_admin_${d.id}`,
+      id: `temp_admin_${d.id}`,
+      name: d.delegateName,
+      email: emailLower,
+      role: 'admin',
+      department: d.delegateDepartment || 'Temporary Admin Delegation',
+      designation: d.delegateDesignation || 'Acting Admin (Delegated)',
+      businessRole: 'Acting Admin (Temp)',
+      facultyId: `TEMP-${d.id.slice(-4).toUpperCase()}`,
+      avatar: `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(d.delegateName)}`,
+      room: 'Central Admin Office (Acting)',
+      approvalStatus: 'approved',
+      isTempAdmin: true,
+      tempAdminExpiresAt: d.expiresAt,
+      tempAdminGrantedBy: d.grantedByName,
+      tempAdminDelegationId: d.id,
+    });
+  });
+
+  return result;
+}
 
 export function calculateDefaultAcademicYear(date = new Date()): AcademicSettings {
   const currentYear = date.getFullYear();
